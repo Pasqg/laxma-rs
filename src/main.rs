@@ -116,6 +116,11 @@ fn start_repl(repl: &mut REPL) {
             return;
         }
 
+        if input == "/ids" {
+            repl.print_ids();
+            continue;
+        }
+
         let start = Instant::now();
         execute_input(repl, input, None);
         println!("Done in {}ms", start.elapsed().as_millis());
