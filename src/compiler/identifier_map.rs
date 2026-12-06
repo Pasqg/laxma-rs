@@ -34,7 +34,7 @@ pub(super) const EMPTY_LIST_ID: IdentifierId = 25;
 pub(super) const FOLDL_ID: IdentifierId = 26;
 pub(super) const EXP_ID: IdentifierId = 27;
 pub(super) const LOG_ID: IdentifierId = 28;
-pub(super) const POW_ID: IdentifierId = 29;
+pub(super) const FPOW_ID: IdentifierId = 29;
 pub(super) const FADD_ID: IdentifierId = 30;
 pub(super) const FMUL_ID: IdentifierId = 31;
 pub(super) const FSUB_ID: IdentifierId = 32;
@@ -81,7 +81,7 @@ impl IdentifierIdMap {
             // Float builtings
             (Rc::new("exp".to_string()), EXP_ID),
             (Rc::new("log".to_string()), LOG_ID),
-            (Rc::new("pow".to_string()), POW_ID),
+            (Rc::new("fpow".to_string()), FPOW_ID),
             (Rc::new("fadd".to_string()), FADD_ID),
             (Rc::new("fmul".to_string()), FMUL_ID),
             (Rc::new("fsub".to_string()), FSUB_ID),

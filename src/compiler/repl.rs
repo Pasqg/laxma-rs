@@ -14,7 +14,7 @@ use crate::parser::token_stream::TokenStream;
 use super::identifier_map::{
     IdentifierId, EMPTY_LIST_ID, IEQ_ID, ERROR_ID, EXP_ID, FADD_ID, FALSE_ID, FDIV_ID, FMUL_ID,
     FOLDL_ID, FSUB_ID, IGE_ID, IGT_ID, IADD_ID, IDIV_ID, IMUL_ID, ISUB_ID, ILE_ID, LIST_ID, LOG_ID,
-    ILT_ID, POW_ID, PRINTLN_ID, PRINT_ID, RANGE_ID, REPL_ID, TRUE_ID, WHILE_ID, WILDCARD_ID,
+    ILT_ID, FPOW_ID, PRINTLN_ID, PRINT_ID, RANGE_ID, REPL_ID, TRUE_ID, WHILE_ID, WILDCARD_ID,
 };
 use super::internal_repr::{
     optimised_expression_repr, DestructuringComponent, Expression, FunctionCall,
@@ -741,7 +741,7 @@ impl REPL {
             }
             EXP_ID => wrap_float(ordered_arg_values[0].as_float().exp()),
             LOG_ID => wrap_float(ordered_arg_values[0].as_float().ln()),
-            POW_ID => wrap_float(
+            FPOW_ID => wrap_float(
                 ordered_arg_values[0]
                     .as_float()
                     .powf(ordered_arg_values[1].as_float()),

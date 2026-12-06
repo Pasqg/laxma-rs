@@ -7,7 +7,7 @@ use crate::compiler::identifier_map::{AND_ID, FALSE_ID, NOT_ID, OR_ID, TRUE_ID, 
 use super::{
     identifier_map::{
         IdentifierId, IdentifierIdMap, EXP_ID, FADD_ID, FDIV_ID, FMUL_ID, FSUB_ID, IADD_ID,
-        IDIV_ID, IMUL_ID, ISUB_ID, LOG_ID, POW_ID,
+        IDIV_ID, IMUL_ID, ISUB_ID, LOG_ID, FPOW_ID,
     },
     internal_repr::{Expression, FunctionCall, FunctionDefinition, Program},
 };
@@ -300,7 +300,7 @@ fn expression_const_expr_optimiser(expr: &Rc<Expression>) -> Rc<Expression> {
             let result = match function_call.id {
                 EXP_ID => float_expr(expr, &[&args[0]], |args| args[0].exp()),
                 LOG_ID => float_expr(expr, &[&args[0]], |args| args[0].ln()),
-                POW_ID => float_expr(expr, &[&args[0], &args[1]], |args| args[0].powf(args[1])),
+                FPOW_ID => float_expr(expr, &[&args[0], &args[1]], |args| args[0].powf(args[1])),
                 IADD_ID => int_expr(expr, &[&args[0], &args[1]], |args| args[0] + args[1]),
                 IMUL_ID => int_expr(expr, &[&args[0], &args[1]], |args| args[0] * args[1]),
                 ISUB_ID => int_expr(expr, &[&args[0], &args[1]], |args| args[0] - args[1]),
