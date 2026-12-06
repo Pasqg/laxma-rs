@@ -1,7 +1,6 @@
 #!/usr/bin/env laxma
 
-import ../lib/builtins
-import ../lib/math
+import lib/core
 
 type Unit -> Celsius | Fahrenheit | Kelvin
 
