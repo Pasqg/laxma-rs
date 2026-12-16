@@ -12,6 +12,36 @@ use super::{
     internal_repr::{Expression, FunctionCall, FunctionDefinition, Program},
 };
 
+/// Desugaring steps — must run BEFORE type checking.
+///
+/// The type checker does not resolve infix calls itself (it only reports
+/// unresolved ones as a missing-infix error), so infix calls have to be
+/// rewritten into their target function calls before type checking. More
+/// desugaring steps can be added here.
+pub fn desugar_function(
+    program: &Program,
+    definition: &Rc<FunctionDefinition>,
+) -> Rc<FunctionDefinition> {
+    Rc::new(FunctionDefinition {
+        id: definition.id,
+        arguments: definition.arguments.clone(),
+        bodies: definition
+            .bodies
+            .iter()
+            .map(|(pattern, expr)| (pattern.clone(), desugar_expression(program, expr)))
+            .collect(),
+    })
+}
+
+pub fn desugar_expression(program: &Program, expr: &Rc<Expression>) -> Rc<Expression> {
+    desugar_infixes(program, expr)
+}
+
+/// Optimisation steps — run AFTER type checking, on the validated program.
+///
+/// Inlining rewrites call sites away, which would erase the argument type
+/// mismatches the type checker needs to see, so this must not run before
+/// type checking. More optimisation steps can be added here.
 pub fn optimise_function(
     program: &Program,
     definition: &Rc<FunctionDefinition>,
@@ -43,8 +73,7 @@ pub fn optimise_expression(
     caller_bindings: &IntMap<IdentifierId, Rc<Expression>>,
     expr: &Rc<Expression>,
 ) -> Rc<Expression> {
-    let expr = desugar_infixes(program, expr);
-    let expr = expression_inline_optimiser(program, caller_ids, caller_bindings, &expr);
+    let expr = expression_inline_optimiser(program, caller_ids, caller_bindings, expr);
     let expr = expression_const_expr_optimiser(&expr);
     expr
 }
@@ -58,16 +87,25 @@ pub fn optimise_expression(
 pub fn desugar_infixes(program: &Program, expr: &Rc<Expression>) -> Rc<Expression> {
     match expr.as_ref() {
         Expression::FunctionCall(function_call) => {
-            let id = match program.infixes.get(&function_call.id) {
-                Some(infix) => infix.function_name,
-                None => function_call.id,
+            // Only calls parsed from an infix expression may be resolved
+            // through the infix table; a direct call to an infix name is an
+            // ordinary (undefined) function call and is left untouched.
+            // An unresolved tagged call keeps its tag so a later pass with
+            // a fuller program view (or the type checker, which reports it
+            // as a missing infix) can still tell where it came from.
+            let (id, is_infix) = match (
+                function_call.is_infix,
+                program.infixes.get(&function_call.id),
+            ) {
+                (true, Some(infix)) => (infix.function_name, false),
+                _ => (function_call.id, function_call.is_infix),
             };
             let arguments = function_call
                 .arguments
                 .iter()
                 .map(|arg| desugar_infixes(program, arg))
                 .collect();
-            Rc::new(Expression::FunctionCall(FunctionCall { id, arguments }))
+            Rc::new(Expression::FunctionCall(FunctionCall { id, arguments, is_infix }))
         }
         Expression::TypeConstructor(type_id, variant_id, expressions) => Rc::new(
             Expression::TypeConstructor(
@@ -135,6 +173,7 @@ fn substitute_bindings(
                     .iter()
                     .map(|expr| substitute_bindings(bindings, expr))
                     .collect(),
+                is_infix: function_call.is_infix,
             }))
         }
         Expression::Identifier(id) => bindings
@@ -415,6 +454,7 @@ mod tests {
     pub fn test_const_expr_optimise_iadd() {
         assert_eq!(
             expression_const_expr_optimiser(&Rc::new(Expression::FunctionCall(FunctionCall {
+                is_infix: false,
                 id: IADD_ID,
                 arguments: vec![
                     Rc::new(Expression::Integer(12)),
@@ -429,6 +469,7 @@ mod tests {
     pub fn test_const_expr_optimise_fmul() {
         assert_eq!(
             expression_const_expr_optimiser(&Rc::new(Expression::FunctionCall(FunctionCall {
+                is_infix: false,
                 id: FMUL_ID,
                 arguments: vec![
                     Rc::new(Expression::Float(12.0)),
@@ -453,6 +494,7 @@ mod tests {
                     bodies: vec![(
                         Pattern::empty(),
                         Rc::new(Expression::FunctionCall(FunctionCall {
+                            is_infix: false,
                             id: IADD_ID,
                             arguments: vec![
                                 Rc::new(Expression::Integer(12)),
@@ -474,11 +516,13 @@ mod tests {
                 &HashSet::from([123]),
                 &IntMap::default(),
                 &Rc::new(Expression::FunctionCall(FunctionCall {
+                    is_infix: false,
                     id: function_id,
                     arguments: vec![],
                 }))
             ),
             Rc::new(Expression::FunctionCall(FunctionCall {
+                is_infix: false,
                 id: IADD_ID,
                 arguments: vec![
                     Rc::new(Expression::Integer(12)),
@@ -506,6 +550,7 @@ mod tests {
                     bodies: vec![(
                         Pattern::empty(),
                         Rc::new(Expression::FunctionCall(FunctionCall {
+                            is_infix: false,
                             id: IADD_ID,
                             arguments: vec![
                                 Rc::new(Expression::Identifier(x_id)),
@@ -527,11 +572,13 @@ mod tests {
                 &HashSet::from([123]),
                 &IntMap::default(),
                 &Rc::new(Expression::FunctionCall(FunctionCall {
+                    is_infix: false,
                     id: function_id,
                     arguments: vec![Rc::new(Expression::Integer(3))],
                 }))
             ),
             Rc::new(Expression::FunctionCall(FunctionCall {
+                is_infix: false,
                 id: IADD_ID,
                 arguments: vec![
                     Rc::new(Expression::Integer(3)),
@@ -596,10 +643,12 @@ mod tests {
                     bodies: vec![(
                         Pattern::empty(),
                         Rc::new(Expression::FunctionCall(FunctionCall {
+                            is_infix: false,
                             id: IADD_ID,
                             arguments: vec![
                                 Rc::new(Expression::Integer(12)),
                                 Rc::new(Expression::FunctionCall(FunctionCall {
+                                                                     is_infix: false,
                                     id: function_id,
                                     arguments: vec![],
                                 })),
@@ -620,15 +669,18 @@ mod tests {
                 &HashSet::from([123]),
                 &IntMap::default(),
                 &Rc::new(Expression::FunctionCall(FunctionCall {
+                    is_infix: false,
                     id: function_id,
                     arguments: vec![],
                 }))
             ),
             Rc::new(Expression::FunctionCall(FunctionCall {
+                is_infix: false,
                 id: IADD_ID,
                 arguments: vec![
                     Rc::new(Expression::Integer(12)),
                     Rc::new(Expression::FunctionCall(FunctionCall {
+                                                         is_infix: false,
                         id: function_id,
                         arguments: vec![],
                     })),
@@ -654,13 +706,16 @@ mod tests {
         let concat_id = get_id(&mut program, "concat");
         let singleton_id = get_id(&mut program, "singleton");
         let expression = Rc::new(Expression::FunctionCall(FunctionCall {
+                    is_infix: false,
                     id: concat_id,
                     arguments: vec![
                         Rc::new(Expression::FunctionCall(FunctionCall {
+                                                             is_infix: false,
                             id: singleton_id,
                             arguments: vec![Rc::new(Expression::Integer(5))]
                         })),
                         Rc::new(Expression::FunctionCall(FunctionCall {
+                                                             is_infix: false,
                             id: singleton_id,
                             arguments: vec![Rc::new(Expression::Integer(6))]
                         })),
@@ -675,13 +730,16 @@ mod tests {
                 &expression,
             ),
             Rc::new(Expression::FunctionCall(FunctionCall {
+                is_infix: false,
                 id: concat_id,
                 arguments: vec![
                     Rc::new(Expression::FunctionCall(FunctionCall {
+                        is_infix: false,
                         id: singleton_id,
                         arguments: vec![Rc::new(Expression::Integer(5))]
                     })),
                     Rc::new(Expression::FunctionCall(FunctionCall {
+                        is_infix: false,
                         id: singleton_id,
                         arguments: vec![Rc::new(Expression::Integer(6))]
                     })),
@@ -698,6 +756,6 @@ mod tests {
         let mut id_map = IdentifierIdMap::new();
         let tokens = Lexer::token_stream(code);
         let program_result = grammar::program_parser().parse(&tokens);
-        to_repr(&program_result.ast, &mut id_map)
+        to_repr(&program_result.ast, &mut id_map, None)
     }
 }

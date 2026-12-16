@@ -6,7 +6,7 @@ use nohash_hasher::IntMap;
 use crate::{
     compiler::{
         identifier_map::{FALSE_ID, TRUE_ID},
-        optimiser::{optimise_expression, optimise_function},
+        optimiser::{desugar_expression, desugar_function},
     },
     parser::ast::AST,
     utils::InsertionOrderHashMap,
@@ -188,6 +188,7 @@ pub(super) struct Destructuring(
 pub(super) struct FunctionCall {
     pub(super) id: IdentifierId,
     pub(super) arguments: Vec<Rc<Expression>>,
+    pub(super) is_infix: bool,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -612,13 +613,13 @@ fn signature_repr(
     ))
 }
 
-pub fn optimised_expression_repr(
+pub fn desugared_expression_repr(
     program: &mut Program,
     ast: &AST<Rules>
 ) -> Result<Rc<Expression>, String> { 
     let expr = expression_repr(ast, &mut program.identifier_id_map);
     if expr.is_ok() {
-        return Ok(optimise_expression(&program, &HashSet::new(), &IntMap::default(), &expr.unwrap()));
+        return Ok(desugar_expression(program, &expr.unwrap()));
     }
 
     return Err(expr.unwrap_err());
@@ -659,6 +660,7 @@ pub fn expression_repr(
             Ok(Rc::new(Expression::FunctionCall(FunctionCall {
                 id: identifier_map.get_id(&Rc::new(ast.matched[0].unwrap_str())),
                 arguments: parameters,
+                is_infix: false,
             })))
         }
         Some(Rules::InfixExpression) => {
@@ -668,6 +670,7 @@ pub fn expression_repr(
             Ok(Rc::new(Expression::FunctionCall(FunctionCall {
                 id: identifier_map.get_id(&Rc::new(op)),
                 arguments: vec![lhs, rhs],
+                is_infix: true,
             })))
         }
         Some(Rules::TypeConstructor) => {
@@ -982,6 +985,7 @@ fn infix_repr(
 pub fn to_repr(
     ast: &AST<Rules>,
     identifier_id_map: &mut IdentifierIdMap,
+    inherited_infixes: Option<&InsertionOrderHashMap<IdentifierId, Rc<InfixDefinition>>>,
 ) -> Result<Program, String> {
     if ast.id.is_none() || ast.id.unwrap() != Rules::Program {
         return Err(format!("Expected a Program AST but got {:?}", ast.id));
@@ -1027,10 +1031,27 @@ pub fn to_repr(
     };
 
     if RUN_OPTIMISER {
-        let vals: Vec<_> = program.functions.values().cloned().collect();
+        // Overlay the inherited infixes (from previously loaded program
+        // state) onto this input's declarations for the desugar pass, so it
+        // sees the same merged view the rest of the system does (type
+        // checking and evaluation resolve against the full program, not
+        // just this input's declarations). The overlay is scoped to the
+        // optimiser only: the returned `infixes` map keeps only the new
+        // declarations, so the caller's registration loop (which rejects
+        // redeclarations) never sees the inherited ones.
+        let mut opt_program = program.clone();
+        if let Some(inherited) = inherited_infixes {
+            for op in inherited.keys() {
+                if !opt_program.infixes.contains_key(op) {
+                    opt_program.infixes
+                        .insert(**op, Rc::clone(inherited.get(op.as_ref()).unwrap()));
+                }
+            }
+        }
+        let vals: Vec<_> = opt_program.functions.values().cloned().collect();
         for definition in vals {
-            let optimised = optimise_function(&program, &definition);
-            program.functions.insert(definition.id, optimised);
+            let desugared = desugar_function(&opt_program, &definition);
+            program.functions.insert(definition.id, desugared);
         }
     }
 

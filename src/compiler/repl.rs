@@ -17,9 +17,10 @@ use super::identifier_map::{
     ILT_ID, FPOW_ID, PRINTLN_ID, PRINT_ID, RANGE_ID, REPL_ID, TRUE_ID, WHILE_ID, WILDCARD_ID,
 };
 use super::internal_repr::{
-    optimised_expression_repr, DestructuringComponent, Expression, FunctionCall,
+    desugared_expression_repr, DestructuringComponent, Expression, FunctionCall,
     FunctionDefinition, Pattern, Program,
 };
+use super::optimiser::{optimise_expression, optimise_function};
 use super::lexer::Lexer;
 use super::type_system::{
     infer_expression_type, infer_function_definition_type, verify_type_definition, TypeInfo,
@@ -98,7 +99,11 @@ impl REPL {
         };
 
         let ast = result.ast;
-        let result = to_repr(&ast, &mut self.program.identifier_id_map);
+        let result = to_repr(
+            &ast,
+            &mut self.program.identifier_id_map,
+            Some(&self.program.infixes),
+        );
         if result.is_ok() {
             let Program {
                 functions,
@@ -227,11 +232,25 @@ impl REPL {
                     .insert(definition.id, Rc::clone(definition));
             }
 
+            // Optimise the functions defined by this input: inline calls and
+            // fold constant expressions. This runs AFTER type checking so the
+            // checker saw the original (un-inlined) call structure and could
+            // report argument type errors that inlining would erase. The
+            // inliner's view is restricted to this input's functions, matching
+            // the previous behaviour where the optimiser ran inside to_repr.
+            let mut optimise_program = self.program.clone();
+            optimise_program.functions = functions.clone();
+            for key in functions.keys() {
+                let definition = optimise_program.functions.get(key.as_ref()).unwrap();
+                let optimised = optimise_function(&optimise_program, definition);
+                self.program.functions.insert(definition.id, optimised);
+            }
+
             return Ok(String::new());
         }
 
         let original_error = result.unwrap_err();
-        let result = optimised_expression_repr(&mut self.program, &ast);
+        let result = desugared_expression_repr(&mut self.program, &ast);
         if result.is_ok() {
             //todo dedup with type system
             let values = to_int_map(HashMap::from([
@@ -250,7 +269,15 @@ impl REPL {
                 &HashSet::new(),
                 &REPL_ID,
             )?;
-            let result = self.evaluate_expression(&REPL_ID, &Rc::new(values), &expression)?;
+            // Optimise after type checking so the checker saw the original
+            // (un-inlined) expression and could report argument type errors.
+            let optimised = optimise_expression(
+                &self.program,
+                &HashSet::new(),
+                &IntMap::default(),
+                &expression,
+            );
+            let result = self.evaluate_expression(&REPL_ID, &Rc::new(values), &optimised)?;
 
             println!(
                 "\nType: {}",
