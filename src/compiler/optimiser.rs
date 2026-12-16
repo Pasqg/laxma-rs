@@ -201,6 +201,10 @@ fn expression_inline_optimiser(
 
             let mut caller_ids = caller_ids.clone();
             if function_call.arguments.is_empty() {
+                // Arity check
+                if !function_definition.arguments.is_empty() {
+                    return Rc::clone(expr);
+                }
                 caller_ids.insert(function_call.id);
                 let optimised = expression_inline_optimiser(
                     program,
@@ -533,6 +537,47 @@ mod tests {
                     Rc::new(Expression::Integer(3)),
                     Rc::new(Expression::Integer(11)),
                 ],
+            })),
+        );
+    }
+
+    #[test]
+    pub fn test_inline_optimiser_arity_for_no_argument_call() {
+        let function_id = 987;
+        let x_id = function_id + 1;
+        let program = Program {
+            functions: InsertionOrderHashMap::from([(
+                function_id,
+                Rc::new(FunctionDefinition {
+                    id: function_id,
+                    arguments: vec![FunctionArgument {
+                        identifier: x_id,
+                        typing: Rc::new(Type::PrimitiveType(INT_ID)),
+                    }],
+                    bodies: vec![(Pattern::empty(), Rc::new(Expression::Identifier(x_id)))],
+                }),
+            )]),
+            dispatches: InsertionOrderHashMap::new(),
+            infixes: InsertionOrderHashMap::new(),
+            types: IntMap::default(),
+            identifier_id_map: IdentifierIdMap::new(),
+        };
+
+        assert_eq!(
+            expression_inline_optimiser(
+                &program,
+                &HashSet::from([123]),
+                &IntMap::default(),
+                &Rc::new(Expression::FunctionCall(FunctionCall {
+                    is_infix: false,
+                    id: function_id,
+                    arguments: vec![],
+                }))
+            ),
+            Rc::new(Expression::FunctionCall(FunctionCall {
+                is_infix: false,
+                id: function_id,
+                arguments: vec![],
             })),
         );
     }
