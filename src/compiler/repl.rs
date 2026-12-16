@@ -232,12 +232,6 @@ impl REPL {
                     .insert(definition.id, Rc::clone(definition));
             }
 
-            // Optimise the functions defined by this input: inline calls and
-            // fold constant expressions. This runs AFTER type checking so the
-            // checker saw the original (un-inlined) call structure and could
-            // report argument type errors that inlining would erase. The
-            // inliner's view is restricted to this input's functions, matching
-            // the previous behaviour where the optimiser ran inside to_repr.
             let mut optimise_program = self.program.clone();
             optimise_program.functions = functions.clone();
             for key in functions.keys() {
@@ -1357,6 +1351,30 @@ mod tests {
             ("cast empty() as List['A]", ok("List::Empty()")),
             ("cast empty() as List[Float]", ok("List::Empty()")),
             ("cast empty() as List[String]", ok("List::Empty()")),
+        ]));
+    }
+
+    #[test]
+    fn test_polymorphic_lambda_binding_is_instantiated_per_call_in_one_expression() {
+        run_test(
+            "with id = (x:'T)->x a = id(1) b = id(2.2) 0",
+            ok("0"),
+        );
+    }
+
+    #[test]
+    fn test_parametrised_function_is_instantiated_per_call_in_one_expression() {
+        run_tests(&InsertionOrderHashMap::from([
+            ("fn id x:'T -> x", ok("")),
+            ("with a = id(1) b = id(2.2) 0", ok("0")),
+        ]));
+    }
+
+    #[test]
+    fn test_pattern_matched_function_with_underscore_pattern() {
+        run_tests(&InsertionOrderHashMap::from([
+            ("type Maybe['T] -> Nothing | Just 'T", ok("")),
+            ("fn get m:Maybe['T] = _ -> 0", ok("")),
         ]));
     }
 
