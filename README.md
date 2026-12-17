@@ -116,7 +116,7 @@ fn empty? x:List['T] =
     List _ _ -> false
 
 fn length x:List['T] =
-    Empty -> true
+    Empty -> 0
     List _ xs -> +(1 length(xs))
 
 fn first x:List['T] =
@@ -131,9 +131,9 @@ Note, all bodies must return the same type for the function to be valid, but the
 Pattern matching must be done on all function arguments, with each destructuring separated by comma. Multiple cases are also supported, delimited with '|'
 
 ```rust
-type Byte -> b0 | b1
+type Bit -> b0 | b1
 
-fn xor a:Byte b:Byte =
+fn xor a:Bit b:Bit =
     b0, b0 | b1, b1 -> b0
     b0, b1 | b1, b0 -> b1
 ```
