@@ -3,6 +3,7 @@ dispatch + x y =
     Int, Int -> iadd(x y)
     String, String -> string_concat(x y)
     # Can still fail at runtime when type don't match, instead it should be caught at compile time
+    List, List -> concat(x y)
     _, List -> cons(x y)
 
 dispatch - x y =
