@@ -1,4 +1,8 @@
 /target
+/target-dbg
+/dbg
+/dbgrepo
+/gccroot
 .cargo/
 .rustup/
 .toolchain/
