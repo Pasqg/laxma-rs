@@ -56,13 +56,14 @@ fn dir_of(path: &str) -> &str {
     }
 }
 
-fn execute_input(repl: &mut REPL, input: &str, base: Option<&str>) {
+fn execute_input(repl: &mut REPL, input: &str, base: Option<&str>) -> bool {
     let mut tokens = Lexer::token_stream(input);
+    let mut success = true;
     while tokens.not_done() && &tokens.peek().unwrap_str() == IMPORT_COMMAND {
         let (_, remaining) = tokens.advance();
         if remaining.not_done() {
             let (file_name, remaining) = remaining.advance();
-            load_file(repl, &file_name.unwrap_str(), base);
+            success &= load_file(repl, &file_name.unwrap_str(), base);
             tokens = remaining;
         } else {
             tokens = remaining;
@@ -70,33 +71,42 @@ fn execute_input(repl: &mut REPL, input: &str, base: Option<&str>) {
     }
 
     if tokens.not_done() {
-        let result = repl.handle_tokens(&tokens);
-        if result.is_err() {
-            println!("ERROR: {:?}", result.unwrap_err());
-        }
+        success &= match repl.handle_tokens(&tokens) {
+            Ok(_) => true,
+            Err(e) => {
+                println!("ERROR: {:?}", e);
+                false
+            }
+        };
     }
+    success
 }
 
-fn load_file(repl: &mut REPL, file_name: &str, base: Option<&str>) {
+fn load_file(repl: &mut REPL, file_name: &str, base: Option<&str>) -> bool {
     let roots = import_roots(base);
     let path = match resolve_import(file_name, &roots) {
         Some(p) => p,
         None => {
             let searched = roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", ");
             println!("ERROR for '{file_name}': not found (searched: {searched})");
-            return;
+            return false;
         }
     };
 
     if path.is_dir() {
+        let mut success = true;
         for entry in read_dir(&path).unwrap() {
-            load_file(repl, entry.unwrap().path().to_str().unwrap(), None);
+            success &= load_file(repl, entry.unwrap().path().to_str().unwrap(), None);
         }
+        success
     } else {
         let name = path.to_string_lossy().to_string();
         match std::fs::read_to_string(&path) {
             Ok(content) => execute_input(repl, &content, Some(dir_of(&name))),
-            Err(e) => println!("ERROR for '{name}': {e}"),
+            Err(e) => {
+                println!("ERROR for '{name}': {e}");
+                false
+            }
         }
     }
 }
@@ -129,16 +139,37 @@ fn start_repl(repl: &mut REPL) {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    let mut dump_optimised = false;
+    let mut positional: Vec<String> = Vec::new();
+    for arg in args.iter().skip(1) {
+        if arg == "--optimiser" {
+            dump_optimised = true;
+        } else {
+            positional.push(arg.clone());
+        }
+    }
     let mut repl = REPL::new();
-    if args.len() <= 1 {
+    if positional.is_empty() {
         start_repl(&mut repl);
     } else {
-        let file_name = &args[1];
-        load_file(&mut repl, file_name, None);
-        let args_string = args.iter().skip(2).map(String::from).collect::<Vec<String>>().join(" ");
-        let result = repl.handle_input(&format!("main({args_string})"));
-        if result.is_err() {
-            println!("ERROR for '{}': {}", file_name, result.unwrap_err());
+        let file_name = &positional[0];
+        let compiled = load_file(&mut repl, file_name, None);
+        if dump_optimised {
+            if !compiled {
+                println!("Skipping optimiser dump: '{file_name}' failed to compile");
+            } else {
+                let output = format!("{file_name}.optimised");
+                match std::fs::write(&output, repl.decompile_program()) {
+                    Ok(()) => println!("Wrote optimised program to {output}"),
+                    Err(e) => println!("ERROR writing '{output}': {e}"),
+                }
+            }
+        } else {
+            let args_string = positional.iter().skip(1).map(String::as_str).collect::<Vec<_>>().join(" ");
+            let result = repl.handle_input(&format!("main({args_string})"));
+            if result.is_err() {
+                println!("ERROR for '{}': {}", file_name, result.unwrap_err());
+            }
         }
     }
 }

@@ -72,6 +72,22 @@ impl REPL {
         &self.program.print_ids();
     }
 
+    pub fn decompile_program(&self) -> String {
+        let mut seen = HashSet::new();
+        self.program
+            .functions
+            .keys()
+            .iter()
+            .filter(|id| seen.insert(***id))
+            .filter_map(|id| {
+                self.program
+                    .functions
+                    .get(id.as_ref())
+                    .map(|function| self.program.decompile_function(&function.id))
+            })
+            .collect()
+    }
+
     pub fn handle_tokens(&mut self, tokens: &TokenStream) -> Result<String, String> {
         //todo: parse should return Result<ParserResult>
         let program_result = grammar::program_parser().parse(tokens);
