@@ -9,7 +9,10 @@ use super::{
         IdentifierId, IdentifierIdMap, EXP_ID, FADD_ID, FDIV_ID, FMUL_ID, FSUB_ID, IADD_ID,
         IDIV_ID, IMUL_ID, ISUB_ID, LOG_ID, FPOW_ID,
     },
-    internal_repr::{Expression, FunctionCall, FunctionDefinition, Program},
+    internal_repr::{
+        Destructuring, DestructuringComponent, Expression, FunctionArgument, FunctionCall,
+        FunctionDefinition, Pattern, Program,
+    },
 };
 
 /// Desugaring steps — must run BEFORE type checking.
@@ -43,7 +46,7 @@ pub fn desugar_expression(program: &Program, expr: &Rc<Expression>) -> Rc<Expres
 /// mismatches the type checker needs to see, so this must not run before
 /// type checking. More optimisation steps can be added here.
 pub fn optimise_function(
-    program: &Program,
+    program: &mut Program,
     definition: &Rc<FunctionDefinition>,
 ) -> Rc<FunctionDefinition> {
     Rc::new(FunctionDefinition {
@@ -68,7 +71,7 @@ pub fn optimise_function(
 }
 
 pub fn optimise_expression(
-    program: &Program,
+    program: &mut Program,
     caller_ids: &HashSet<IdentifierId>,
     caller_bindings: &IntMap<IdentifierId, Rc<Expression>>,
     expr: &Rc<Expression>,
@@ -201,11 +204,124 @@ fn substitute_bindings(
     }
 }
 
+fn rename_identifiers(
+    renames: &IntMap<IdentifierId, IdentifierId>,
+    expr: &Rc<Expression>,
+) -> Rc<Expression> {
+    match expr.as_ref() {
+        Expression::TypeConstructor(type_id, variant_id, expressions) => Rc::new(
+            Expression::TypeConstructor(
+                *type_id,
+                *variant_id,
+                expressions
+                    .iter()
+                    .map(|expr| rename_identifiers(renames, expr))
+                    .collect(),
+            ),
+        ),
+        Expression::FunctionCall(function_call) => Rc::new(Expression::FunctionCall(FunctionCall {
+            id: function_call.id,
+            arguments: function_call
+                .arguments
+                .iter()
+                .map(|expr| rename_identifiers(renames, expr))
+                .collect(),
+            is_infix: function_call.is_infix,
+        })),
+        Expression::Identifier(id) => renames
+            .get(id)
+            .map_or_else(|| Rc::clone(expr), |new_id| Rc::new(Expression::Identifier(*new_id))),
+        Expression::Integer(_) | Expression::Float(_) | Expression::String(_) => Rc::clone(expr),
+        Expression::WithBlock(items, expression) => Rc::new(Expression::WithBlock(
+            items
+                .iter()
+                .map(|(binding_id, expr)| (*binding_id, rename_identifiers(renames, expr)))
+                .collect(),
+            rename_identifiers(renames, expression),
+        )),
+        Expression::Cast(expression, t) => Rc::new(Expression::Cast(
+            rename_identifiers(renames, expression),
+            Rc::clone(t),
+        )),
+        Expression::If(condition, true_branch, false_branch) => Rc::new(Expression::If(
+            rename_identifiers(renames, condition),
+            rename_identifiers(renames, true_branch),
+            rename_identifiers(renames, false_branch),
+        )),
+        Expression::LambdaExpression(function_definition) => Rc::new(Expression::LambdaExpression(
+            Rc::new(rename_function_definition(renames, function_definition)),
+        )),
+    }
+}
+
+fn rename_function_definition(
+    renames: &IntMap<IdentifierId, IdentifierId>,
+    definition: &Rc<FunctionDefinition>,
+) -> FunctionDefinition {
+    FunctionDefinition {
+        id: definition.id,
+        arguments: definition
+            .arguments
+            .iter()
+            .map(|argument| FunctionArgument {
+                identifier: renames
+                    .get(&argument.identifier)
+                    .copied()
+                    .unwrap_or(argument.identifier),
+                typing: Rc::clone(&argument.typing),
+            })
+            .collect(),
+        bodies: definition
+            .bodies
+            .iter()
+            .map(|(pattern, expr)| (
+                rename_pattern(renames, pattern),
+                rename_identifiers(renames, expr),
+            ))
+            .collect(),
+    }
+}
+
+fn rename_pattern(
+    renames: &IntMap<IdentifierId, IdentifierId>,
+    pattern: &Pattern,
+) -> Pattern {
+    Pattern {
+        components: pattern
+            .components
+            .iter()
+            .map(|component| rename_destructuring_component(renames, component))
+            .collect(),
+    }
+}
+
+fn rename_destructuring_component(
+    renames: &IntMap<IdentifierId, IdentifierId>,
+    component: &DestructuringComponent,
+) -> DestructuringComponent {
+    match component {
+        DestructuringComponent::Identifier(id) => {
+            DestructuringComponent::Identifier(renames.get(id).copied().unwrap_or(*id))
+        }
+        DestructuringComponent::Destructuring(destructuring) => {
+            DestructuringComponent::Destructuring(Destructuring(
+                destructuring.0,
+                destructuring
+                    .1
+                    .iter()
+                    .map(|component| rename_destructuring_component(renames, component))
+                    .collect(),
+            ))
+        }
+        other => other.clone(),
+    }
+}
+
 /*
  * Substitutes function calls with the contained expression
  */
 fn expression_inline_optimiser(
-    program: &Program,
+    program: &mut Program,
     caller_ids: &HashSet<IdentifierId>,
     caller_bindings: &IntMap<IdentifierId, Rc<Expression>>,
     expr: &Rc<Expression>,
@@ -238,10 +354,17 @@ fn expression_inline_optimiser(
                 return Rc::clone(expr);
             }
 
+            let callee_params: Vec<IdentifierId> = function_definition
+                .arguments
+                .iter()
+                .map(|argument| argument.identifier)
+                .collect();
+            let callee_body = Rc::clone(&function_definition.bodies[0].1);
+
             let mut caller_ids = caller_ids.clone();
             if function_call.arguments.is_empty() {
                 // Arity check
-                if !function_definition.arguments.is_empty() {
+                if !callee_params.is_empty() {
                     return Rc::clone(expr);
                 }
                 caller_ids.insert(function_call.id);
@@ -249,25 +372,28 @@ fn expression_inline_optimiser(
                     program,
                     &caller_ids,
                     caller_bindings,
-                    &function_definition.bodies[0].1,
+                    &callee_body,
                 );
 
                 substitute_bindings(&caller_bindings, &optimised)
             } else {
-                if function_call.arguments.len() != function_definition.arguments.len() {
+                if function_call.arguments.len() != callee_params.len() {
                     return Rc::clone(expr);
                 }
 
+                let mut renames = IntMap::<IdentifierId, IdentifierId>::default();
                 let mut bindings = caller_bindings.clone();
-                for i in 0..function_call.arguments.len() {
+                for (i, argument) in function_call.arguments.iter().enumerate() {
+                    let fresh_id = program
+                        .identifier_id_map
+                        .get_id(&Rc::new(format!(
+                            "__inlined_{}_{}",
+                            function_call.id, i
+                        )));
+                    renames.insert(callee_params[i], fresh_id);
                     bindings.insert(
-                        function_definition.arguments[i].identifier,
-                        optimise_expression(
-                            program,
-                            &caller_ids,
-                            caller_bindings,
-                            &function_call.arguments[i],
-                        ),
+                        fresh_id,
+                        optimise_expression(program, &caller_ids, caller_bindings, argument),
                     );
                 }
 
@@ -276,7 +402,7 @@ fn expression_inline_optimiser(
                     program,
                     &caller_ids,
                     &bindings,
-                    &function_definition.bodies[0].1,
+                    &rename_identifiers(&renames, &callee_body),
                 );
 
                 substitute_bindings(&bindings, &optimised)
@@ -512,7 +638,7 @@ mod tests {
 
         assert_eq!(
             expression_inline_optimiser(
-                &program,
+                &mut program,
                 &HashSet::from([123]),
                 &IntMap::default(),
                 &Rc::new(Expression::FunctionCall(FunctionCall {
@@ -568,7 +694,7 @@ mod tests {
 
         assert_eq!(
             expression_inline_optimiser(
-                &program,
+                &mut program,
                 &HashSet::from([123]),
                 &IntMap::default(),
                 &Rc::new(Expression::FunctionCall(FunctionCall {
@@ -592,7 +718,7 @@ mod tests {
     pub fn test_inline_optimiser_arity_for_no_argument_call() {
         let function_id = 987;
         let x_id = function_id + 1;
-        let program = Program {
+        let mut program = Program {
             functions: InsertionOrderHashMap::from([(
                 function_id,
                 Rc::new(FunctionDefinition {
@@ -612,7 +738,7 @@ mod tests {
 
         assert_eq!(
             expression_inline_optimiser(
-                &program,
+                &mut program,
                 &HashSet::from([123]),
                 &IntMap::default(),
                 &Rc::new(Expression::FunctionCall(FunctionCall {
@@ -665,7 +791,7 @@ mod tests {
 
         assert_eq!(
             expression_inline_optimiser(
-                &program,
+                &mut program,
                 &HashSet::from([123]),
                 &IntMap::default(),
                 &Rc::new(Expression::FunctionCall(FunctionCall {
@@ -724,7 +850,7 @@ mod tests {
 
         assert_eq!(
             optimise_expression(
-                &program,
+                &mut program,
                 &HashSet::from([concat_id]),
                 &IntMap::default(),
                 &expression,

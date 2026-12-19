@@ -235,8 +235,8 @@ impl REPL {
             let mut optimise_program = self.program.clone();
             optimise_program.functions = functions.clone();
             for key in functions.keys() {
-                let definition = optimise_program.functions.get(key.as_ref()).unwrap();
-                let optimised = optimise_function(&optimise_program, definition);
+                let definition = Rc::clone(optimise_program.functions.get(key.as_ref()).unwrap());
+                let optimised = optimise_function(&mut optimise_program, &definition);
                 self.program.functions.insert(definition.id, optimised);
             }
 
@@ -266,7 +266,7 @@ impl REPL {
             // Optimise after type checking so the checker saw the original
             // (un-inlined) expression and could report argument type errors.
             let optimised = optimise_expression(
-                &self.program,
+                &mut self.program,
                 &HashSet::new(),
                 &IntMap::default(),
                 &expression,
