@@ -405,6 +405,15 @@ impl REPL {
                                     }
                                     bindings.insert(x, Rc::clone(value));
                                 }
+                                (DestructuringComponent::Identifier(i), Value::String(_)) => {
+                                    bindings.insert(*i, Rc::clone(value));
+                                }
+                                (DestructuringComponent::Identifier(i), Value::Float(_)) => {
+                                    bindings.insert(*i, Rc::clone(value));
+                                }
+                                (DestructuringComponent::Identifier(i), Value::Function(_, _)) => {
+                                    bindings.insert(*i, Rc::clone(value));
+                                }
                                 _ => {
                                     return Err(format!(
                                         "Unsupported destructuring in function '{}'",
