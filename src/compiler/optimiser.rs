@@ -4,6 +4,8 @@ use nohash_hasher::IntMap;
 
 use crate::compiler::identifier_map::{AND_ID, FALSE_ID, NOT_ID, OR_ID, TRUE_ID, XOR_ID};
 
+use super::type_system::{resolve_dispatch_arm, TypeInfo};
+
 use super::{
     identifier_map::{
         IdentifierId, IdentifierIdMap, EXP_ID, FADD_ID, FDIV_ID, FMUL_ID, FSUB_ID, IADD_ID,
@@ -15,12 +17,6 @@ use super::{
     },
 };
 
-/// Desugaring steps — must run BEFORE type checking.
-///
-/// The type checker does not resolve infix calls itself (it only reports
-/// unresolved ones as a missing-infix error), so infix calls have to be
-/// rewritten into their target function calls before type checking. More
-/// desugaring steps can be added here.
 pub fn desugar_function(
     program: &Program,
     definition: &Rc<FunctionDefinition>,
@@ -40,13 +36,9 @@ pub fn desugar_expression(program: &Program, expr: &Rc<Expression>) -> Rc<Expres
     desugar_infixes(program, expr)
 }
 
-/// Optimisation steps — run AFTER type checking, on the validated program.
-///
-/// Inlining rewrites call sites away, which would erase the argument type
-/// mismatches the type checker needs to see, so this must not run before
-/// type checking. More optimisation steps can be added here.
 pub fn optimise_function(
     program: &mut Program,
+    type_info: &TypeInfo,
     definition: &Rc<FunctionDefinition>,
 ) -> Rc<FunctionDefinition> {
     Rc::new(FunctionDefinition {
@@ -60,8 +52,11 @@ pub fn optimise_function(
                     pattern.clone(),
                     optimise_expression(
                         program,
+                        type_info,
+                        &definition.id,
                         &HashSet::from([definition.id]),
                         &IntMap::default(),
+                        &[],
                         expr,
                     ),
                 )
@@ -72,11 +67,22 @@ pub fn optimise_function(
 
 pub fn optimise_expression(
     program: &mut Program,
+    type_info: &TypeInfo,
+    current_function_id: &IdentifierId,
     caller_ids: &HashSet<IdentifierId>,
     caller_bindings: &IntMap<IdentifierId, Rc<Expression>>,
+    local_bindings: &[(IdentifierId, Rc<Expression>)],
     expr: &Rc<Expression>,
 ) -> Rc<Expression> {
-    let expr = expression_inline_optimiser(program, caller_ids, caller_bindings, expr);
+    let expr = expression_inline_optimiser(
+        program,
+        type_info,
+        current_function_id,
+        caller_ids,
+        caller_bindings,
+        local_bindings,
+        expr,
+    );
     let expr = expression_const_expr_optimiser(&expr);
     expr
 }
@@ -322,8 +328,11 @@ fn rename_destructuring_component(
  */
 fn expression_inline_optimiser(
     program: &mut Program,
+    type_info: &TypeInfo,
+    current_function_id: &IdentifierId,
     caller_ids: &HashSet<IdentifierId>,
     caller_bindings: &IntMap<IdentifierId, Rc<Expression>>,
+    local_bindings: &[(IdentifierId, Rc<Expression>)],
     expr: &Rc<Expression>,
 ) -> Rc<Expression> {
     match expr.as_ref() {
@@ -333,12 +342,88 @@ fn expression_inline_optimiser(
                 return Rc::clone(expr);
             }
 
-            // Skip builtins
+            // For builtins only optimise the call arguments
             if IdentifierIdMap::new()
                 .get_identifier(&function_call.id)
                 .is_some()
             {
-                return Rc::clone(expr);
+                return Rc::new(Expression::FunctionCall(FunctionCall {
+                    id: function_call.id,
+                    is_infix: function_call.is_infix,
+                    arguments: function_call
+                        .arguments
+                        .iter()
+                        .map(|argument| {
+                            optimise_expression(
+                                program,
+                                type_info,
+                                current_function_id,
+                                caller_ids,
+                                caller_bindings,
+                                local_bindings,
+                                argument,
+                            )
+                        })
+                        .collect(),
+                }));
+            }
+
+            if let Some(dispatch) = program.dispatches.get(&function_call.id) {
+                let dispatch = Rc::clone(dispatch);
+                let arm_index = resolve_dispatch_arm(
+                    program,
+                    type_info,
+                    current_function_id,
+                    caller_bindings,
+                    local_bindings,
+                    &dispatch,
+                    &function_call.arguments,
+                );
+                if let Some(arm_index) = arm_index {
+                    let (_, body) = &dispatch.bodies[arm_index];
+                    let callee_params: Vec<IdentifierId> =
+                        dispatch.arguments.iter().copied().collect();
+
+                    let mut renames = IntMap::<IdentifierId, IdentifierId>::default();
+                    let mut bindings = caller_bindings.clone();
+                    for (i, argument) in function_call.arguments.iter().enumerate() {
+                        let fresh_id = program
+                            .identifier_id_map
+                            .get_id(&Rc::new(format!(
+                                "__inlined_{}_{}",
+                                function_call.id, i
+                            )));
+                        renames.insert(callee_params[i], fresh_id);
+                        bindings.insert(
+                            fresh_id,
+                            optimise_expression(
+                                program,
+                                type_info,
+                                current_function_id,
+                                &caller_ids,
+                                caller_bindings,
+                                local_bindings,
+                                argument,
+                            ),
+                        );
+                    }
+
+                    let mut dispatch_ids = caller_ids.clone();
+                    dispatch_ids.insert(function_call.id);
+                    let optimised = expression_inline_optimiser(
+                        program,
+                        type_info,
+                        current_function_id,
+                        &dispatch_ids,
+                        &bindings,
+                        local_bindings,
+                        &rename_identifiers(&renames, body),
+                    );
+
+                    return substitute_bindings(&bindings, &optimised);
+                } else {
+                    return Rc::clone(expr);
+                }
             }
 
             let function_definition = program.functions.get(&function_call.id);
@@ -370,8 +455,11 @@ fn expression_inline_optimiser(
                 caller_ids.insert(function_call.id);
                 let optimised = expression_inline_optimiser(
                     program,
+                    type_info,
+                    current_function_id,
                     &caller_ids,
                     caller_bindings,
+                    local_bindings,
                     &callee_body,
                 );
 
@@ -393,37 +481,59 @@ fn expression_inline_optimiser(
                     renames.insert(callee_params[i], fresh_id);
                     bindings.insert(
                         fresh_id,
-                        optimise_expression(program, &caller_ids, caller_bindings, argument),
+                        optimise_expression(
+                            program,
+                            type_info,
+                            current_function_id,
+                            &caller_ids,
+                            caller_bindings,
+                            local_bindings,
+                            argument,
+                        ),
                     );
                 }
 
                 caller_ids.insert(function_call.id);
                 let optimised = expression_inline_optimiser(
                     program,
+                    type_info,
+                    current_function_id,
                     &caller_ids,
                     &bindings,
+                    local_bindings,
                     &rename_identifiers(&renames, &callee_body),
                 );
 
                 substitute_bindings(&bindings, &optimised)
             }
         }
-        /*
-         * With-block bindings should only be substituted in the final expression if there is only one occurrence
-         * Naive inlining might result in worse performance by discarding cached computation
-         */
-        Expression::WithBlock(items, expression) => Rc::new(Expression::WithBlock(
-            items
-                .iter()
-                .map(|(id, expr)| {
-                    (
-                        *id,
-                        optimise_expression(program, caller_ids, caller_bindings, expr),
-                    )
-                })
-                .collect(),
-            Rc::clone(expression),
-        )),
+        Expression::WithBlock(items, expression) => {
+            let mut local = local_bindings.to_vec();
+            let mut optimised_items = Vec::with_capacity(items.len());
+            for (id, expr) in items {
+                let optimised_expr = optimise_expression(
+                    program,
+                    type_info,
+                    current_function_id,
+                    caller_ids,
+                    caller_bindings,
+                    &local,
+                    expr,
+                );
+                local.push((*id, optimised_expr.clone()));
+                optimised_items.push((*id, optimised_expr));
+            }
+            let optimised = optimise_expression(
+                program,
+                type_info,
+                current_function_id,
+                caller_ids,
+                caller_bindings,
+                &local,
+                expression,
+            );
+            Rc::new(Expression::WithBlock(optimised_items, optimised))
+        }
         Expression::Integer(_) | Expression::Float(_) | Expression::String(_) => Rc::clone(expr),
         Expression::Identifier(id) => {
             if let Some(binding) = caller_bindings.get(id) {
@@ -438,21 +548,63 @@ fn expression_inline_optimiser(
                 *variant_id,
                 expressions
                     .iter()
-                    .map(|expr| optimise_expression(program, caller_ids, caller_bindings, expr))
+                    .map(|expr| {
+                        optimise_expression(
+                            program,
+                            type_info,
+                            current_function_id,
+                            caller_ids,
+                            caller_bindings,
+                            local_bindings,
+                            expr,
+                        )
+                    })
                     .collect(),
             ))
         }
         Expression::Cast(expression, t) => Rc::new(Expression::Cast(
-            optimise_expression(program, caller_ids, caller_bindings, expression),
+            optimise_expression(
+                program,
+                type_info,
+                current_function_id,
+                caller_ids,
+                caller_bindings,
+                local_bindings,
+                expression,
+            ),
             Rc::clone(t),
         )),
         Expression::If(expression, expression1, expression2) => Rc::new(Expression::If(
-            optimise_expression(program, caller_ids, caller_bindings, expression),
-            optimise_expression(program, caller_ids, caller_bindings, expression1),
-            optimise_expression(program, caller_ids, caller_bindings, expression2),
+            optimise_expression(
+                program,
+                type_info,
+                current_function_id,
+                caller_ids,
+                caller_bindings,
+                local_bindings,
+                expression,
+            ),
+            optimise_expression(
+                program,
+                type_info,
+                current_function_id,
+                caller_ids,
+                caller_bindings,
+                local_bindings,
+                expression1,
+            ),
+            optimise_expression(
+                program,
+                type_info,
+                current_function_id,
+                caller_ids,
+                caller_bindings,
+                local_bindings,
+                expression2,
+            ),
         )),
         Expression::LambdaExpression(function_definition) => Rc::new(Expression::LambdaExpression(
-            optimise_function(program, function_definition),
+            optimise_function(program, type_info, function_definition),
         )),
     }
 }
@@ -562,15 +714,18 @@ mod tests {
     use crate::{
         compiler::{
             grammar,
-            identifier_map::{IdentifierId, IdentifierIdMap, FMUL_ID, IADD_ID, INT_ID},
+            identifier_map::{
+                IdentifierId, IdentifierIdMap, FLOAT_ID, FMUL_ID, IADD_ID, INT_ID,
+            },
             internal_repr::{
-                to_repr, Expression, FunctionArgument, FunctionCall, FunctionDefinition, Pattern,
-                Program, Type,
+                to_repr, DispatchDefinition, DestructuringComponent, Expression,
+                FunctionArgument, FunctionCall, FunctionDefinition, Pattern, Program, Type,
             },
             lexer::Lexer,
             optimiser::{
                 expression_const_expr_optimiser, expression_inline_optimiser, optimise_expression,
             },
+            type_system::TypeInfo,
         },
         parser::combinators::ParserCombinator,
         utils::InsertionOrderHashMap,
@@ -639,8 +794,11 @@ mod tests {
         assert_eq!(
             expression_inline_optimiser(
                 &mut program,
+                &TypeInfo::new(),
+                &999,
                 &HashSet::from([123]),
                 &IntMap::default(),
+                &[],
                 &Rc::new(Expression::FunctionCall(FunctionCall {
                     is_infix: false,
                     id: function_id,
@@ -695,8 +853,11 @@ mod tests {
         assert_eq!(
             expression_inline_optimiser(
                 &mut program,
+                &TypeInfo::new(),
+                &999,
                 &HashSet::from([123]),
                 &IntMap::default(),
+                &[],
                 &Rc::new(Expression::FunctionCall(FunctionCall {
                     is_infix: false,
                     id: function_id,
@@ -739,8 +900,11 @@ mod tests {
         assert_eq!(
             expression_inline_optimiser(
                 &mut program,
+                &TypeInfo::new(),
+                &999,
                 &HashSet::from([123]),
                 &IntMap::default(),
+                &[],
                 &Rc::new(Expression::FunctionCall(FunctionCall {
                     is_infix: false,
                     id: function_id,
@@ -792,8 +956,11 @@ mod tests {
         assert_eq!(
             expression_inline_optimiser(
                 &mut program,
+                &TypeInfo::new(),
+                &999,
                 &HashSet::from([123]),
                 &IntMap::default(),
+                &[],
                 &Rc::new(Expression::FunctionCall(FunctionCall {
                     is_infix: false,
                     id: function_id,
@@ -851,8 +1018,11 @@ mod tests {
         assert_eq!(
             optimise_expression(
                 &mut program,
+                &TypeInfo::new(),
+                &concat_id,
                 &HashSet::from([concat_id]),
                 &IntMap::default(),
+                &[],
                 &expression,
             ),
             Rc::new(Expression::FunctionCall(FunctionCall {
@@ -883,5 +1053,201 @@ mod tests {
         let tokens = Lexer::token_stream(code);
         let program_result = grammar::program_parser().parse(&tokens);
         to_repr(&program_result.ast, &mut id_map, None)
+    }
+
+    fn dispatch_program() -> (Program, IdentifierId, IdentifierId, IdentifierId) {
+        let dispatch_id = 777;
+        let x = 555;
+        let y = 556;
+        let program = Program {
+            functions: InsertionOrderHashMap::new(),
+            dispatches: InsertionOrderHashMap::from([(dispatch_id,
+                Rc::new(DispatchDefinition {
+                    id: dispatch_id,
+                    arguments: vec![x, y],
+                    bodies: vec![
+                        (
+                            Pattern::new(vec![
+                                DestructuringComponent::Identifier(INT_ID),
+                                DestructuringComponent::Identifier(INT_ID),
+                            ]),
+                            Rc::new(Expression::Identifier(x)),
+                        ),
+                        (
+                            Pattern::new(vec![
+                                DestructuringComponent::Identifier(FLOAT_ID),
+                                DestructuringComponent::Identifier(FLOAT_ID),
+                            ]),
+                            Rc::new(Expression::Identifier(y)),
+                        ),
+                    ],
+                }),
+            )]),
+            infixes: InsertionOrderHashMap::new(),
+            types: IntMap::default(),
+            identifier_id_map: IdentifierIdMap::new(),
+        };
+        (program, dispatch_id, x, y)
+    }
+
+    #[test]
+    pub fn test_inline_optimiser_dispatch_inlines_selected_arm() {
+        let (mut program, dispatch_id, _x, _y) = dispatch_program();
+
+        // +(1 2) -> Int/Int arm -> first argument
+        let result = expression_inline_optimiser(
+            &mut program,
+            &TypeInfo::new(),
+            &999,
+            &HashSet::new(),
+            &IntMap::default(),
+            &[],
+            &Rc::new(Expression::FunctionCall(FunctionCall {
+                is_infix: false,
+                id: dispatch_id,
+                arguments: vec![
+                    Rc::new(Expression::Integer(1)),
+                    Rc::new(Expression::Integer(2)),
+                ],
+            })),
+        );
+        assert_eq!(result, Rc::new(Expression::Integer(1)));
+
+        // +(1.5 2.5) -> Float/Float arm -> second argument
+        let result = expression_inline_optimiser(
+            &mut program,
+            &TypeInfo::new(),
+            &999,
+            &HashSet::new(),
+            &IntMap::default(),
+            &[],
+            &Rc::new(Expression::FunctionCall(FunctionCall {
+                is_infix: false,
+                id: dispatch_id,
+                arguments: vec![
+                    Rc::new(Expression::Float(1.5)),
+                    Rc::new(Expression::Float(2.5)),
+                ],
+            })),
+        );
+        assert_eq!(result, Rc::new(Expression::Float(2.5)));
+    }
+
+    #[test]
+    pub fn test_inline_optimiser_dispatch_without_matching_arm_keeps_call() {
+        let (mut program, dispatch_id, _x, _y) = dispatch_program();
+
+        // +(1 2.5) matches no arm
+        let call = Rc::new(Expression::FunctionCall(FunctionCall {
+            is_infix: false,
+            id: dispatch_id,
+            arguments: vec![
+                Rc::new(Expression::Integer(1)),
+                Rc::new(Expression::Float(2.5)),
+            ],
+        }));
+        assert_eq!(
+            expression_inline_optimiser(
+                &mut program,
+                &TypeInfo::new(),
+                &999,
+                &HashSet::new(),
+                &IntMap::default(),
+                &[],
+                &call,
+            ),
+            call
+        );
+    }
+
+    #[test]
+    pub fn test_inline_optimiser_recursive_dispatch_keeps_nested_call() {
+        // A self-recursive dispatch: d z: Int -> d(z)
+        let dispatch_id = 666;
+        let z = 667;
+        let mut program = Program {
+            functions: InsertionOrderHashMap::new(),
+            dispatches: InsertionOrderHashMap::from([(dispatch_id,
+                Rc::new(DispatchDefinition {
+                    id: dispatch_id,
+                    arguments: vec![z],
+                    bodies: vec![(
+                        Pattern::new(vec![DestructuringComponent::Identifier(INT_ID)]),
+                        Rc::new(Expression::FunctionCall(FunctionCall {
+                            is_infix: false,
+                            id: dispatch_id,
+                            arguments: vec![Rc::new(Expression::Identifier(z))],
+                        })),
+                    )],
+                }),
+            )]),
+            infixes: InsertionOrderHashMap::new(),
+            types: IntMap::default(),
+            identifier_id_map: IdentifierIdMap::new(),
+        };
+
+        // d(3) inlines to d(3): the nested self-call is guarded by the caller set
+        let result = expression_inline_optimiser(
+            &mut program,
+            &TypeInfo::new(),
+            &999,
+            &HashSet::new(),
+            &IntMap::default(),
+            &[],
+            &Rc::new(Expression::FunctionCall(FunctionCall {
+                is_infix: false,
+                id: dispatch_id,
+                arguments: vec![Rc::new(Expression::Integer(3))],
+            })),
+        );
+        assert_eq!(
+            result,
+            Rc::new(Expression::FunctionCall(FunctionCall {
+                is_infix: false,
+                id: dispatch_id,
+                arguments: vec![Rc::new(Expression::Integer(3))],
+            }))
+        );
+    }
+
+    #[test]
+    pub fn test_inline_optimiser_dispatch_with_block_bindings() {
+        // with a = 2 b = 3 -> dispatch(a b)
+        // should resolve dispatch call in with block
+        let (mut program, dispatch_id, _x, _y) = dispatch_program();
+        let a = 888;
+        let b = 889;
+        let result = expression_inline_optimiser(
+            &mut program,
+            &TypeInfo::new(),
+            &999,
+            &HashSet::new(),
+            &IntMap::default(),
+            &[],
+            &Rc::new(Expression::WithBlock(
+                vec![
+                    (a, Rc::new(Expression::Integer(2))),
+                    (b, Rc::new(Expression::Integer(3))),
+                ],
+                Rc::new(Expression::FunctionCall(FunctionCall {
+                    is_infix: false,
+                    id: dispatch_id,
+                    arguments: vec![
+                        Rc::new(Expression::Identifier(a)),
+                        Rc::new(Expression::Identifier(b)),
+                    ],
+                })),
+            )),
+        );
+        assert_eq!(
+            result,
+            Rc::new(Expression::WithBlock(
+                vec![
+                    (a, Rc::new(Expression::Integer(2))),
+                    (b, Rc::new(Expression::Integer(3))),
+                ],
+                Rc::new(Expression::Identifier(a)),
+            ))
+        );
     }
 }

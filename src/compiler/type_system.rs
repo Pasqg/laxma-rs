@@ -11,7 +11,8 @@ use super::{
         VOID_ID, WILDCARD_ID,
     },
     internal_repr::{
-        DestructuringComponent, Expression, FunctionDefinition, Program, RcType, Type,
+        DispatchDefinition, DestructuringComponent, Expression, FunctionDefinition, Program,
+        RcType, Type,
         TypeDefinition, TypeVariant,
     },
     utils::to_int_map,
@@ -591,6 +592,142 @@ pub fn infer_expression_type(
         current_function_id,
     )?;
     Ok(fully_resolve_type(&result_type, &inference_state))
+}
+
+pub(super) fn resolve_dispatch_arm(
+    program: &mut Program,
+    type_info: &TypeInfo,
+    current_function_id: &IdentifierId,
+    caller_bindings: &IntMap<IdentifierId, Rc<Expression>>,
+    local_bindings: &[(IdentifierId, Rc<Expression>)],
+    dispatch: &DispatchDefinition,
+    call_arguments: &[Rc<Expression>],
+) -> Option<usize> {
+    let mut environment = TypeEnvironment::new(type_info);
+    let mut external_type_variable_ids = HashSet::new();
+    if let Some(function_type) = type_info.function_types.get(current_function_id) {
+        if let Type::FunctionType(_, argument_types, _, captures) = function_type.as_ref() {
+            for argument_type in argument_types {
+                for type_parameter in argument_type.type_parameters() {
+                    external_type_variable_ids.insert(type_parameter);
+                }
+            }
+            if let Some(function_definition) = program.functions.get(current_function_id) {
+                for (argument, argument_type) in
+                    function_definition.arguments.iter().zip(argument_types.iter())
+                {
+                    environment.bindings.insert(
+                        argument.identifier,
+                        TypeEnvironmentBinding::MonomorphicType(Rc::clone(argument_type)),
+                    );
+                }
+            }
+            if let Some(captured_bindings) = captures {
+                for (identifier_id, type_t) in captured_bindings.as_ref() {
+                    environment.bindings.insert(
+                        *identifier_id,
+                        TypeEnvironmentBinding::MonomorphicType(Rc::clone(type_t)),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut inference_state = InferenceState::new();
+    inference_state.rigid_type_variable_ids = external_type_variable_ids.clone();
+
+    // Inlined (renamed) parameters may reference each other, so seed them to
+    // a fixed point instead of in a single pass.
+    let mut passes = 0;
+    let mut inferred_any = true;
+    while inferred_any && passes <= caller_bindings.len() {
+        inferred_any = false;
+        passes += 1;
+        for (identifier_id, bound_expression) in caller_bindings {
+            if environment.bindings.contains_key(identifier_id) {
+                continue;
+            }
+            if let Ok(bound_type) = infer_expression_type_in_environment(
+                bound_expression,
+                program,
+                type_info,
+                &environment,
+                &mut inference_state,
+                &external_type_variable_ids,
+                current_function_id,
+            ) {
+                environment.bindings.insert(
+                    *identifier_id,
+                    TypeEnvironmentBinding::MonomorphicType(bound_type),
+                );
+                inferred_any = true;
+            }
+        }
+    }
+
+    for (identifier_id, bound_expression) in local_bindings {
+        if let Ok(bound_type) = infer_expression_type_in_environment(
+            bound_expression,
+            program,
+            type_info,
+            &environment,
+            &mut inference_state,
+            &external_type_variable_ids,
+            current_function_id,
+        ) {
+            environment.bindings.insert(
+                *identifier_id,
+                TypeEnvironmentBinding::MonomorphicType(bound_type),
+            );
+        }
+    }
+
+    if call_arguments.len() != dispatch.arguments.len() {
+        return None;
+    }
+    let mut argument_types = Vec::new();
+    for argument in call_arguments {
+        let argument_type = infer_expression_type_in_environment(
+            argument,
+            program,
+            type_info,
+            &environment,
+            &mut inference_state,
+            &external_type_variable_ids,
+            current_function_id,
+        )
+        .ok()?;
+        argument_types.push(argument_type);
+    }
+
+    for (index, (pattern, _)) in dispatch.bodies.iter().enumerate() {
+        if pattern.components.len() != dispatch.arguments.len() {
+            return None;
+        }
+
+        let mut matching_arguments = 0;
+        for i in 0..pattern.components.len() {
+            match &pattern.components[i] {
+                DestructuringComponent::Identifier(type_id) => {
+                    if *type_id != WILDCARD_ID
+                        && inference_state.resolve_type(&argument_types[i]).id() != *type_id
+                    {
+                        continue;
+                    }
+                    matching_arguments += 1
+                }
+                _ => {
+                    return None;
+                }
+            }
+        }
+
+        if matching_arguments == dispatch.arguments.len() {
+            return Some(index);
+        }
+    }
+
+    None
 }
 
 fn infer_expression_type_in_environment(
@@ -1629,8 +1766,10 @@ mod tests {
     use crate::compiler::{
         identifier_map::{LIST_ID, REPL_ID},
         internal_repr::{
-            Destructuring, DispatchDefinition, FunctionArgument, FunctionCall, Pattern,
+            Destructuring, DispatchDefinition, FunctionArgument, FunctionCall, InfixDefinition,
+            Pattern,
         },
+        optimiser::desugar_infixes,
     };
 
     fn test_program() -> (Program, TypeInfo) {
@@ -2504,6 +2643,188 @@ mod tests {
         assert_eq!(
             error,
             "Dispatch 'describe' is not defined for arguments 'Float, Float'"
+        );
+    }
+
+    fn infix_call_expression(
+        function_id: IdentifierId,
+        arguments: Vec<Rc<Expression>>,
+    ) -> Rc<Expression> {
+        Rc::new(Expression::FunctionCall(FunctionCall {
+            id: function_id,
+            arguments,
+            is_infix: true,
+        }))
+    }
+
+    fn sum_dispatch_program() -> (Program, TypeInfo) {
+        let (mut program, type_info) = test_program();
+        let plus = identifier_id(&mut program, "+");
+        let x = identifier_id(&mut program, "x");
+        let y = identifier_id(&mut program, "y");
+
+        program.dispatches.insert(
+            plus,
+            Rc::new(DispatchDefinition {
+                id: plus,
+                arguments: vec![x, y],
+                bodies: vec![
+                    (
+                        Pattern::new(vec![
+                            DestructuringComponent::Identifier(INT_ID),
+                            DestructuringComponent::Identifier(INT_ID),
+                        ]),
+                        Rc::new(Expression::Integer(3)),
+                    ),
+                    (
+                        Pattern::new(vec![
+                            DestructuringComponent::Identifier(FLOAT_ID),
+                            DestructuringComponent::Identifier(FLOAT_ID),
+                        ]),
+                        Rc::new(Expression::Float(3.5)),
+                    ),
+                    (
+                        Pattern::new(vec![
+                            DestructuringComponent::Identifier(STRING_ID),
+                            DestructuringComponent::Identifier(STRING_ID),
+                        ]),
+                        Rc::new(Expression::String(Rc::new("ss".to_string()))),
+                    ),
+                ],
+            }),
+        );
+        program.infixes.insert(
+            plus,
+            Rc::new(InfixDefinition {
+                op: plus,
+                function_name: plus,
+            }),
+        );
+
+        (program, type_info)
+    }
+
+    #[test]
+    fn test_infix_dispatch_call_desugars_to_plain_dispatch_call() {
+        let (mut program, type_info) = sum_dispatch_program();
+        let plus = identifier_id(&mut program, "+");
+
+        let call = infix_call_expression(
+            plus,
+            vec![Rc::new(Expression::Integer(1)), Rc::new(Expression::Integer(2))],
+        );
+        let desugared = desugar_infixes(&program, &call);
+        match desugared.as_ref() {
+            Expression::FunctionCall(function_call) => {
+                assert!(!function_call.is_infix);
+                assert_eq!(function_call.id, plus);
+            }
+            other => panic!("expected a function call, got {:?}", other),
+        }
+
+        assert_eq!(
+            infer_in_repl_scope(&desugared, &mut program, &type_info)
+                .unwrap()
+                .full_repr(&program.identifier_id_map)
+                .as_str(),
+            "Int"
+        );
+    }
+
+    #[test]
+    fn test_infix_dispatch_selects_branch_by_argument_type() {
+        let (mut program, type_info) = sum_dispatch_program();
+        let plus = identifier_id(&mut program, "+");
+
+        let float_call = desugar_infixes(
+            &program,
+            &infix_call_expression(
+                plus,
+                vec![Rc::new(Expression::Float(1.5)), Rc::new(Expression::Float(2.5))],
+            ),
+        );
+        assert_eq!(
+            infer_in_repl_scope(&float_call, &mut program, &type_info)
+                .unwrap()
+                .full_repr(&program.identifier_id_map)
+                .as_str(),
+            "Float"
+        );
+
+        let string_call = desugar_infixes(
+            &program,
+            &infix_call_expression(
+                plus,
+                vec![
+                    Rc::new(Expression::String(Rc::new("a".to_string()))),
+                    Rc::new(Expression::String(Rc::new("b".to_string()))),
+                ],
+            ),
+        );
+        assert_eq!(
+            infer_in_repl_scope(&string_call, &mut program, &type_info)
+                .unwrap()
+                .full_repr(&program.identifier_id_map)
+                .as_str(),
+            "String"
+        );
+
+        let unmatched_call = desugar_infixes(
+            &program,
+            &infix_call_expression(
+                plus,
+                vec![Rc::new(Expression::Integer(1)), Rc::new(Expression::Float(2.5))],
+            ),
+        );
+        let error = infer_in_repl_scope(&unmatched_call, &mut program, &type_info).unwrap_err();
+        assert_eq!(
+            error,
+            "Dispatch '+' is not defined for arguments 'Int, Float'"
+        );
+    }
+
+    #[test]
+    fn test_prefix_call_to_infix_dispatch_matches_infix() {
+        let (mut program, type_info) = sum_dispatch_program();
+        let plus = identifier_id(&mut program, "+");
+
+        let prefix_call = function_call_expression(
+            plus,
+            vec![Rc::new(Expression::Integer(1)), Rc::new(Expression::Integer(2))],
+        );
+        assert_eq!(
+            infer_in_repl_scope(&prefix_call, &mut program, &type_info)
+                .unwrap()
+                .full_repr(&program.identifier_id_map)
+                .as_str(),
+            "Int"
+        );
+    }
+
+    #[test]
+    fn test_unresolved_infix_call_reports_error() {
+        let (mut program, type_info) = sum_dispatch_program();
+        let unknown = identifier_id(&mut program, "%");
+
+        let call = desugar_infixes(
+            &program,
+            &infix_call_expression(
+                unknown,
+                vec![Rc::new(Expression::Integer(1)), Rc::new(Expression::Integer(2))],
+            ),
+        );
+        match call.as_ref() {
+            Expression::FunctionCall(function_call) => {
+                // An unresolved tagged call keeps its tag for the type checker.
+                assert!(function_call.is_infix);
+            }
+            other => panic!("expected a function call, got {:?}", other),
+        }
+
+        let error = infer_in_repl_scope(&call, &mut program, &type_info).unwrap_err();
+        assert_eq!(
+            error,
+            "Infix '%' is not defined in function 'REPL'"
         );
     }
 }

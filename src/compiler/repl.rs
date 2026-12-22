@@ -252,7 +252,8 @@ impl REPL {
             optimise_program.functions = functions.clone();
             for key in functions.keys() {
                 let definition = Rc::clone(optimise_program.functions.get(key.as_ref()).unwrap());
-                let optimised = optimise_function(&mut optimise_program, &definition);
+                let optimised =
+                    optimise_function(&mut optimise_program, &self.type_info, &definition);
                 self.program.functions.insert(definition.id, optimised);
             }
 
@@ -283,8 +284,11 @@ impl REPL {
             // (un-inlined) expression and could report argument type errors.
             let optimised = optimise_expression(
                 &mut self.program,
+                &self.type_info,
+                &REPL_ID,
                 &HashSet::new(),
                 &IntMap::default(),
+                &[],
                 &expression,
             );
             let result = self.evaluate_expression(&REPL_ID, &Rc::new(values), &optimised)?;
