@@ -454,7 +454,25 @@ impl Program {
                     self.decompile_expression(expression2)
                 )
             }
-            Expression::LambdaExpression(function_definition) => format!("LAMBDA"),
+            Expression::LambdaExpression(function_definition) => {
+                let arguments = function_definition
+                    .arguments
+                    .iter()
+                    .map(|arg| {
+                        format!(
+                            "{}:{}",
+                            self.var_name(&arg.identifier),
+                            arg.typing.full_repr(&self.identifier_id_map)
+                        )
+                    })
+                    .collect::<Vec<String>>()
+                    .join(", ");
+                format!(
+                    "({}) -> {}",
+                    arguments,
+                    self.decompile_expression(&function_definition.bodies[0].1)
+                )
+            }
         }
     }
 }
@@ -1031,14 +1049,6 @@ pub fn to_repr(
     };
 
     if RUN_OPTIMISER {
-        // Overlay the inherited infixes (from previously loaded program
-        // state) onto this input's declarations for the desugar pass, so it
-        // sees the same merged view the rest of the system does (type
-        // checking and evaluation resolve against the full program, not
-        // just this input's declarations). The overlay is scoped to the
-        // optimiser only: the returned `infixes` map keeps only the new
-        // declarations, so the caller's registration loop (which rejects
-        // redeclarations) never sees the inherited ones.
         let mut opt_program = program.clone();
         if let Some(inherited) = inherited_infixes {
             for op in inherited.keys() {
