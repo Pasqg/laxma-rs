@@ -106,6 +106,24 @@ Functions can also have multiple arguments, separated by whitespace:
 fn add x:Int y:Int -> +(x y)
 ```
 
+### Function calls
+
+A function call is simply an identifier (function name) followed by an argument list between `(` and `)`. There must be no space between the identifier and the argument list. The arguments are separated either by space or by comma 
+
+Below are all valid examples of function calls:
+```
+fun(a b c)
+fun(a,b, c)
+fun()
+```
+
+Below is an invalid examples of function call, which parses as an expression list where the first element is an identifier and the second element is an infix (with b as operator):
+```
+fun (a b c)
+```
+
+The whitespace rule is necessary because otherwise we can't tell a function call with 3 parameters from an identifier followed by an infix. 
+
 ### Pattern matching
 
 Functions can have multiple bodies by using pattern matching:

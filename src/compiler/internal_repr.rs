@@ -13,7 +13,7 @@ use crate::{
 };
 
 use super::{
-    grammar::Rules,
+    grammar::{Rules, NO_SPACE_TOKEN},
     identifier_map::{IdentifierId, IdentifierIdMap, UNDECIDED_ID},
 };
 
@@ -670,7 +670,7 @@ pub fn expression_repr(
         ))),
         Some(Rules::FunctionCall) => {
             let mut parameters = Vec::new();
-            for child in &body.children[2].children {
+            for child in &body.children[3].children {
                 if child.id == Some(Rules::Expression) {
                     parameters.push(expression_repr(child, identifier_map)?);
                 }
@@ -693,7 +693,7 @@ pub fn expression_repr(
         }
         Some(Rules::TypeConstructor) => {
             let mut parameters = Vec::new();
-            for child in &body.children[4].children {
+            for child in &body.children[5].children {
                 if child.id == Some(Rules::Expression) {
                     parameters.push(expression_repr(child, identifier_map)?);
                 }
@@ -757,6 +757,7 @@ pub fn expression_repr(
                         body.matched
                             .iter()
                             .map(|t| t.unwrap_str())
+                            .filter(|t| *t != NO_SPACE_TOKEN)
                             .map(|t| {
                                 if t.as_str() == "->" {
                                     " -> ".to_string()

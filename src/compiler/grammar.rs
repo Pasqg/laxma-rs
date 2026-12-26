@@ -41,7 +41,9 @@ pub enum Rules {
     Program,
 }
 
-const IDENTIFIER_REGEX: &'static str = r"[a-zA-Z?_\+\-\*\/><=\^\.][a-zA-Z?_\+\-\*\/0-9\^=\.]*";
+pub const NO_SPACE_TOKEN: &str = "\u{1}";
+pub const KEYWORDS: [&str; 8] = ["fn", "type", "with", "if", "dispatch", "cast", "as", "infix"];
+pub const IDENTIFIER_REGEX: &'static str = r"[a-zA-Z?_\+\-\*\/><=\^\.][a-zA-Z?_\+\-\*\/0-9\^=\.]*";
 const INTEGER_REGEX: &'static str = r"[\-\+]?\d+";
 const FLOAT_REGEX: &'static str = r"[\-\+]?\d+\.\d+";
 const STRING_REGEX: &'static str = r#"\"[^\"]*\""#;
@@ -62,16 +64,7 @@ pub(super) const LEXER_REGEX: [&'static str; 7] = [
 fn identifier() -> Combinators<Rules> {
     exclude(
         Combinators::MatchRegex(MatchRegex::new(Some(Rules::Identifier), IDENTIFIER_REGEX)),
-        or_match_flat(vec![
-            slit("fn"),
-            slit("type"),
-            slit("with"),
-            slit("if"),
-            slit("dispatch"),
-            slit("cast"),
-            slit("as"),
-            slit("infix"),
-        ]),
+        or_match_flat(KEYWORDS.iter().map(|keyword| slit(*keyword)).collect()),
     )
 }
 
@@ -211,21 +204,20 @@ fn infix_declaration() -> Combinators<Rules> {
 
 pub fn expression_parser() -> Combinators<Rules> {
     let expression = parser_ref();
+
     let function_call = || {
         and_match(
             Rules::FunctionCall,
             vec![
                 identifier(),
+                slit(NO_SPACE_TOKEN),
                 slit("("),
                 many(
                     Some(Rules::Arguments),
                     expression.clone(),
                     Some(optional(slit(","))),
                 ),
-                aborting(
-                    slit(")"),
-                    format!("Expected ')' in function call at {{line}}:{{col}}"),
-                ),
+                slit(")"),
             ],
         )
     };
@@ -240,6 +232,7 @@ pub fn expression_parser() -> Combinators<Rules> {
                     identifier(),
                     format!("Expected identifier after '::' at {{line}}:{{col}}"),
                 ),
+                slit(NO_SPACE_TOKEN),
                 aborting(
                     slit("("),
                     format!("Expected '(' in type constructor call at {{line}}:{{col}}"),

@@ -3,7 +3,7 @@ use std::rc::Rc;
 use regex::Regex;
 
 use crate::{
-    compiler::grammar::LEXER_REGEX,
+    compiler::grammar::{IDENTIFIER_REGEX, KEYWORDS, LEXER_REGEX, NO_SPACE_TOKEN},
     parser::token_stream::{Token, TokenInfo, TokenStream},
 };
 
@@ -15,23 +15,54 @@ impl Lexer {
         let re = Regex::new(&pattern).unwrap();
 
         let lines: Vec<&str> = input.split("\n").collect();
-        let mut matches = Vec::new();
+        let mut tokens = Vec::new();
         for i in 0..lines.len() {
             let line = lines[i].trim();
             if !line.starts_with("#") {
                 re.find_iter(line)
                     .map(|m| Token::str(m.as_str().trim(), TokenInfo::new(i + 1, m.start() + 1)))
                     .filter(|token| !token.unwrap_str().is_empty())
-                    .for_each(|token| matches.push(token));
+                    .for_each(|token| tokens.push(token));
             }
         }
 
-        let last_info = if matches.is_empty() {
+        Self::postprocess(&tokens)
+    }
+
+    fn postprocess(tokens: &Vec<Token>)  -> TokenStream {
+        let postprocessed_tokens = Self::add_no_space_tokens(tokens);
+
+        let last_info = if postprocessed_tokens.is_empty() {
             TokenInfo::new(1, 1)
         } else {
-            matches[matches.len() - 1].info()
+            postprocessed_tokens[postprocessed_tokens.len() - 1].info()
         };
-        TokenStream::new(Rc::new(matches), last_info)
+        TokenStream::new(Rc::new(postprocessed_tokens), last_info)
+    }
+
+    fn add_no_space_tokens(tokens: &[Token]) -> Vec<Token> {
+        let mut postprocessed = Vec::with_capacity(tokens.len());
+
+        let identifier_regex = Regex::new(IDENTIFIER_REGEX).unwrap();
+        for (i, token) in tokens.iter().enumerate() {
+            if i > 0 {
+                let prev = &tokens[i - 1];
+                let prev_end_col = prev.info().col + prev.unwrap_str().len();
+                let has_no_space = token.info().line == prev.info().line
+                    && token.info().col == prev_end_col;
+                if has_no_space
+                    && token.unwrap_str() == "("
+                    && identifier_regex.is_match(&prev.unwrap_str())
+                    && !KEYWORDS.contains(&token.unwrap_str().as_str()) {
+                        postprocessed.push(Token::str(
+                        NO_SPACE_TOKEN,
+                        TokenInfo::new(token.info().line, token.info().col),
+                    ));
+                }
+            }
+            postprocessed.push(token.clone());
+        }
+        postprocessed
     }
 }
 
@@ -39,6 +70,7 @@ impl Lexer {
 mod tests {
     use std::rc::Rc;
 
+    use crate::compiler::grammar::{NO_SPACE_TOKEN};
     use crate::parser::token_stream::{Token, TokenInfo, TokenStream};
 
     use super::Lexer;
@@ -52,7 +84,7 @@ mod tests {
             TokenStream::with_offset(
                 Rc::new(vec![Token::str("identifier", TokenInfo::new(1, 1))]),
                 0,
-                TokenInfo::new(0, 0),
+                TokenInfo::new(1, 1),
             )
         )
     }
@@ -69,7 +101,7 @@ mod tests {
                     Token::str("two", TokenInfo::new(1, 5))
                 ]),
                 0,
-                TokenInfo::new(0, 0),
+                TokenInfo::new(1, 5),
             )
         )
     }
@@ -87,7 +119,7 @@ mod tests {
                     Token::str("three", TokenInfo::new(1, 11))
                 ]),
                 0,
-                TokenInfo::new(0, 0),
+                TokenInfo::new(1, 11),
             )
         )
     }
@@ -108,7 +140,7 @@ mod tests {
                     Token::str(r#"" one two . -> one""#, TokenInfo::new(1, 30)),
                 ]),
                 0,
-                TokenInfo::new(0, 0),
+                TokenInfo::new(1, 30),
             )
         )
     }
@@ -130,7 +162,7 @@ mod tests {
                     Token::str("+5", TokenInfo::new(1, 26)),
                 ]),
                 0,
-                TokenInfo::new(0, 0),
+                TokenInfo::new(1, 26),
             )
         )
     }
@@ -156,20 +188,23 @@ mod tests {
                     Token::str("[", TokenInfo::new(1, 16)),
                     Token::str("]", TokenInfo::new(1, 18)),
                     Token::str("one", TokenInfo::new(1, 20)),
+                    Token::str(NO_SPACE_TOKEN, TokenInfo::new(1, 23)),
                     Token::str("(", TokenInfo::new(1, 23)),
                     Token::str(")", TokenInfo::new(1, 24)),
                     Token::str("two", TokenInfo::new(1, 26)),
+                    Token::str(NO_SPACE_TOKEN, TokenInfo::new(1, 29)),
                     Token::str("(", TokenInfo::new(1, 29)),
                     Token::str("three", TokenInfo::new(1, 30)),
                     Token::str(")", TokenInfo::new(1, 35)),
                     Token::str("four", TokenInfo::new(1, 37)),
+                    Token::str(NO_SPACE_TOKEN, TokenInfo::new(1, 41)),
                     Token::str("(", TokenInfo::new(1, 41)),
                     Token::str("five", TokenInfo::new(1, 42)),
                     Token::str("six", TokenInfo::new(1, 47)),
                     Token::str(")", TokenInfo::new(1, 50)),
                 ]),
                 0,
-                TokenInfo::new(0, 0),
+                TokenInfo::new(1, 50),
             )
         )
     }
@@ -198,7 +233,7 @@ mod tests {
                     Token::str("W", TokenInfo::new(1, 35)),
                 ]),
                 0,
-                TokenInfo::new(0, 0),
+                TokenInfo::new(1, 35),
             )
         )
     }
@@ -215,24 +250,55 @@ mod tests {
                     Token::str("type", TokenInfo::new(1, 1)),
                     Token::str("::", TokenInfo::new(1, 5)),
                     Token::str("variant", TokenInfo::new(1, 7)),
+                    Token::str(NO_SPACE_TOKEN, TokenInfo::new(1, 14)),
                     Token::str("(", TokenInfo::new(1, 14)),
                     Token::str(")", TokenInfo::new(1, 15)),
                     Token::str("type", TokenInfo::new(1, 17)),
                     Token::str("::", TokenInfo::new(1, 21)),
                     Token::str("Variant", TokenInfo::new(1, 23)),
+                    Token::str(NO_SPACE_TOKEN, TokenInfo::new(1, 30)),
                     Token::str("(", TokenInfo::new(1, 30)),
                     Token::str("data", TokenInfo::new(1, 31)),
                     Token::str(")", TokenInfo::new(1, 35)),
                     Token::str("Type", TokenInfo::new(1, 37)),
                     Token::str("::", TokenInfo::new(1, 41)),
                     Token::str("variant", TokenInfo::new(1, 43)),
+                    Token::str(NO_SPACE_TOKEN, TokenInfo::new(1, 50)),
                     Token::str("(", TokenInfo::new(1, 50)),
                     Token::str("data", TokenInfo::new(1, 51)),
                     Token::str("data", TokenInfo::new(1, 56)),
                     Token::str(")", TokenInfo::new(1, 60)),
                 ]),
                 0,
-                TokenInfo::new(0, 0),
+                TokenInfo::new(1, 60),
+            )
+        )
+    }
+
+    #[test]
+    fn test_add_no_space_tokens() {
+        let stream = Lexer::token_stream("f(x) f (x) g  (x)");
+
+        assert_eq!(
+            stream,
+            TokenStream::with_offset(
+                Rc::new(vec![
+                    Token::str("f", TokenInfo::new(1, 1)),
+                    Token::str(NO_SPACE_TOKEN, TokenInfo::new(1, 2)),
+                    Token::str("(", TokenInfo::new(1, 2)),
+                    Token::str("x", TokenInfo::new(1, 3)),
+                    Token::str(")", TokenInfo::new(1, 4)),
+                    Token::str("f", TokenInfo::new(1, 6)),
+                    Token::str("(", TokenInfo::new(1, 8)),
+                    Token::str("x", TokenInfo::new(1, 9)),
+                    Token::str(")", TokenInfo::new(1, 10)),
+                    Token::str("g", TokenInfo::new(1, 12)),
+                    Token::str("(", TokenInfo::new(1, 15)),
+                    Token::str("x", TokenInfo::new(1, 16)),
+                    Token::str(")", TokenInfo::new(1, 17)),
+                ]),
+                0,
+                TokenInfo::new(1, 17),
             )
         )
     }
