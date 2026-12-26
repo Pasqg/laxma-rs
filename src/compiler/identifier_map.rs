@@ -55,6 +55,7 @@ pub(super) const GE_ID: IdentifierId = 46;
 pub(super) const LE_ID: IdentifierId = 47;
 pub(super) const STRING_CONCAT_ID: IdentifierId = 48;
 pub(super) const STRING_LENGTH_ID: IdentifierId = 49;
+pub(super) const STRING_EQ_ID: IdentifierId = 50;
 
 #[derive(Debug, Clone)]
 pub(super) struct IdentifierIdMap {
@@ -107,6 +108,7 @@ impl IdentifierIdMap {
             (Rc::new("foldl".to_string()), FOLDL_ID),
             (Rc::new("string_concat".to_string()), STRING_CONCAT_ID),
             (Rc::new("string_length".to_string()), STRING_LENGTH_ID),
+            (Rc::new("string_eq".to_string()), STRING_EQ_ID),
             (Rc::new(">".to_string()), GT_ID),
             (Rc::new("<".to_string()), LT_ID),
             (Rc::new("==".to_string()), EQ_ID),
